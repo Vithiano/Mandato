@@ -1,0 +1,296 @@
+/**
+ * Tests d'intégration de bout en bout (node:test, sans dépendance).
+ * Chaque exécution utilise une base et un coffre-fort temporaires.
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mandato-test-'));
+process.env.DATA_DIR = path.join(tmp, 'data');
+process.env.STORAGE_DIR = path.join(tmp, 'storage');
+process.env.NODE_ENV = 'test';
+
+const app = require('../server');
+const { REFERENCE_PATTERN, generateRequestReference } = require('../src/lib/reference');
+const { createPdf } = require('../src/lib/pdf');
+
+let server;
+let base;
+
+/** Petit client HTTP avec gestion des cookies. */
+function client() {
+  const jar = new Map();
+  async function req(url, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
+    if (jar.size) headers.cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+    const res = await fetch(base + url, { ...opts, headers, redirect: 'manual' });
+    for (const c of res.headers.getSetCookie()) {
+      const [pair] = c.split(';');
+      const i = pair.indexOf('=');
+      const k = pair.slice(0, i); const v = pair.slice(i + 1);
+      if (/Max-Age=0/.test(c)) jar.delete(k); else jar.set(k, v);
+    }
+    res.text_ = await res.text();
+    return res;
+  }
+  const csrfOf = (html) => (html.match(/name="_csrf" value="([^"]+)"/) || [])[1];
+  async function login(email, password = 'Mandato2026!') {
+    const page = await req('/connexion');
+    const res = await req('/connexion', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: csrfOf(page.text_), email, password }) });
+    assert.strictEqual(res.status, 303, 'connexion attendue');
+    return res;
+  }
+  async function postForm(url, fields, pageUrl) {
+    const page = await req(pageUrl || url);
+    return req(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ _csrf: csrfOf(page.text_), ...fields }) });
+  }
+  return { req, login, csrfOf, postForm, jar };
+}
+
+test.before(async () => {
+  await app.ensureReady();
+  await new Promise((resolve) => { server = app.listen(0, '127.0.0.1', resolve); });
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+test.after(async () => {
+  server.close();
+  const db = require('../src/db/database');
+  try { await db.close(); } catch { /* déjà fermée */ }
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* nettoyage Windows différé */ }
+});
+
+test('références de dossier au format REQ-AAAA-XXXX et distinctes des dossiers existants', async () => {
+  const { all } = require('../src/db/database');
+  const existing = new Set((await all('SELECT reference FROM requests')).map((r) => r.reference));
+  for (let i = 0; i < 50; i += 1) {
+    const r = await generateRequestReference();
+    assert.match(r, REFERENCE_PATTERN);
+    assert.ok(!existing.has(r));
+  }
+});
+
+test('pages publiques et PWA accessibles avec en-têtes de sécurité', async () => {
+  const c = client();
+  for (const url of ['/', '/home', '/services', '/services?categorie=LEGALISATION', '/services?q=naissance', '/fonctionnement-securite', '/demande', '/nouvelle-demande', '/suivi', '/dossiers', '/profil', '/accessibilite', '/hors-ligne']) {
+    const res = await c.req(url);
+    assert.strictEqual(res.status, 200, url);
+    assert.match(res.text_, /<html lang="fr">/);
+    assert.match(res.text_, /Aller au contenu principal/);
+  }
+  assert.strictEqual((await c.req('/manifest.webmanifest')).status, 200);
+  assert.strictEqual((await c.req('/sw.js')).status, 200);
+  const home = await c.req('/');
+  assert.match(home.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.strictEqual(home.headers.get('x-frame-options'), 'DENY');
+  assert.match(home.text_, /Nouvelle démarche/);
+  assert.match(home.text_, /Comment ça marche/);
+  assert.match(home.text_, /bottom-nav/);
+});
+
+test('POST sans jeton CSRF refusé', async () => {
+  const res = await client().req('/suivi', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'reference=x&email=y' });
+  assert.strictEqual(res.status, 403);
+});
+
+test('demande incomplète : erreurs explicites et code 422', async () => {
+  const c = client();
+  const page = await c.req('/demande');
+  const fd = new FormData();
+  fd.set('_csrf', c.csrfOf(page.text_));
+  fd.set('beneficiary_type', 'PROCHE');
+  const res = await c.req('/demande', { method: 'POST', body: fd });
+  assert.strictEqual(res.status, 422);
+  assert.match(res.text_, /error-summary/);
+  assert.match(res.text_, /nom complet de votre proche/);
+});
+
+test('parcours complet de demande avec téléversement chiffré et création de compte', async () => {
+  const c = client();
+  const page = await c.req('/demande?service=extrait-acte-naissance');
+  const fd = new FormData();
+  const fields = {
+    _csrf: c.csrfOf(page.text_), beneficiary_type: 'SELF', needs_reduced_mobility: 'on', service_id: '1',
+    target_administration: 'Mairie de Thiès', urgency: 'EXPRESS', description: 'Extrait de naissance pour passeport.',
+    delivery_mode: 'UPLOAD', contact_name: 'Test Utilisateur', contact_phone: '+221 77 000 11 22', contact_email: 'test@exemple.com',
+    consent: 'on', create_account: 'on', password: 'MotDePasse123', password_confirm: 'MotDePasse123',
+  };
+  for (const [k, v] of Object.entries(fields)) fd.set(k, v);
+  fd.append('piece_identite', new Blob([createPdf([{ text: 'CNI test' }])], { type: 'application/pdf' }), 'cni.pdf');
+  const res = await c.req('/demande', { method: 'POST', body: fd });
+  assert.strictEqual(res.status, 303, res.text_.slice(0, 300));
+  const confirm = await c.req('/demande/confirmation');
+  const ref = (confirm.text_.match(/REQ-\d{4}-[A-Z0-9]{4,6}/) || [])[0];
+  assert.ok(ref, 'code de suivi affiché');
+
+  const dossier = await c.req(`/mon-espace/dossiers/${ref}`);
+  assert.strictEqual(dossier.status, 200);
+  assert.match(dossier.text_, /cni\.pdf/);
+  const docId = dossier.text_.match(/\/documents\/(\d+)\/telecharger/)[1];
+  const dl = await c.req(`/documents/${docId}/telecharger`);
+  assert.strictEqual(dl.status, 200);
+  assert.ok(dl.text_.startsWith('%PDF-'), 'document déchiffré correctement');
+
+  const mandat = await c.req(`/mon-espace/dossiers/${ref}/mandat/modele.pdf`);
+  assert.strictEqual(mandat.headers.get('content-type'), 'application/pdf');
+  assert.match(mandat.text_, /MANDAT DE REPR/);
+});
+
+test('fichier au faux format rejeté (contrôle des magic bytes)', async () => {
+  const c = client();
+  await c.login('awa.diallo@exemple.com');
+  const page = await c.req('/mon-espace/dossiers/REQ-2026-K7P4');
+  const fd = new FormData();
+  fd.set('_csrf', c.csrfOf(page.text_));
+  fd.set('category', 'PIECE_IDENTITE');
+  fd.append('fichiers', new Blob(['<script>alert(1)</script>'], { type: 'application/pdf' }), 'faux.pdf');
+  const res = await c.req('/mon-espace/dossiers/REQ-2026-K7P4/documents', { method: 'POST', body: fd });
+  assert.strictEqual(res.status, 303);
+  const after = await c.req('/mon-espace/dossiers/REQ-2026-K7P4');
+  assert.match(after.text_, /n.{1,10}est pas accepté/);
+});
+
+test('cloisonnement : un client ne voit pas le dossier d\u2019un autre', async () => {
+  const c = client();
+  await c.login('awa.diallo@exemple.com');
+  const own = await c.req('/mon-espace');
+  assert.match(own.text_, /REQ-2026-K7P4/);
+  assert.doesNotMatch(own.text_, /REQ-2026-M3XR/);
+  assert.strictEqual((await c.req('/mon-espace/dossiers/REQ-2026-M3XR')).status, 404);
+  assert.strictEqual((await c.req('/admin')).status, 403);
+});
+
+test('client : dépôt de pièce manquante -> retour automatique en validation', async () => {
+  const c = client();
+  await c.login('awa.diallo@exemple.com');
+  const page = await c.req('/mon-espace/dossiers/REQ-2026-K7P4');
+  const fd = new FormData();
+  fd.set('_csrf', c.csrfOf(page.text_));
+  fd.set('category', 'PIECE_IDENTITE');
+  fd.append('fichiers', new Blob([createPdf([{ text: 'CNI lisible' }])], { type: 'application/pdf' }), 'cni-lisible.pdf');
+  await c.req('/mon-espace/dossiers/REQ-2026-K7P4/documents', { method: 'POST', body: fd });
+  const after = await c.req('/mon-espace/dossiers/REQ-2026-K7P4');
+  assert.match(after.text_, /Étape 2 sur 7 : <strong>En attente de validation/);
+});
+
+test('admin : règles de transition, mandat, devis et purge sécurisée', async () => {
+  const c = client();
+  await c.login('admin@mandato.demo');
+  const ref = 'REQ-2026-K7P4';
+  // Mandat non validé -> passage refusé
+  await c.postForm(`/admin/dossiers/${ref}/statut`, { to_status: 'PRET_POUR_EXECUTION', public_comment: '' }, `/admin/dossiers/${ref}`);
+  let fiche = await c.req(`/admin/dossiers/${ref}`);
+  assert.match(fiche.text_, /mandat de représentation doit être validé/);
+  // Validation du mandat puis passage autorisé
+  await c.postForm(`/admin/dossiers/${ref}/mandat`, { decision: 'VALIDE' }, `/admin/dossiers/${ref}`);
+  await c.postForm(`/admin/dossiers/${ref}/statut`, { to_status: 'PRET_POUR_EXECUTION', public_comment: 'Dossier complet.', internal_note: 'RAS' }, `/admin/dossiers/${ref}`);
+  fiche = await c.req(`/admin/dossiers/${ref}`);
+  assert.match(fiche.text_, /Statut mis à jour/);
+  // Devis
+  const page = await c.req(`/admin/dossiers/${ref}`);
+  const body = new URLSearchParams({ _csrf: c.csrfOf(page.text_), fee_amount: '5 000', express_fee_amount: '0', status: 'ENVOYE', notes: '' });
+  body.append('disb_label', 'Timbre communal'); body.append('disb_amount', '1500');
+  body.append('disb_label', ''); body.append('disb_amount', '');
+  await c.req(`/admin/dossiers/${ref}/devis`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
+  fiche = await c.req(`/admin/dossiers/${ref}`);
+  assert.match(fiche.text_, /6\u00a0500\u00a0FCFA/);
+
+  // Purge sur dossier clôturé
+  const closed = 'REQ-2026-B9TQ';
+  const before = await c.req(`/admin/dossiers/${closed}`);
+  const idDoc = before.text_.match(/\/documents\/(\d+)\/telecharger[^>]*>[\s\S]*?passeport/);
+  await c.postForm(`/admin/dossiers/${closed}/purge`, { confirm_reference: closed }, `/admin/dossiers/${closed}`);
+  const afterPurge = await c.req(`/admin/dossiers/${closed}`);
+  assert.match(afterPurge.text_, /Purge effectuée/);
+  assert.match(afterPurge.text_, /détruite/);
+  void idDoc;
+});
+
+test('suivi public : bonne combinaison code + e-mail uniquement', async () => {
+  const c = client();
+  let res = await c.postForm('/suivi', { reference: 'REQ-2026-M3XR', email: 'koffi.mensah@exemple.com' });
+  assert.strictEqual(res.status, 200);
+  assert.match(res.text_, /En cours à l/);
+  res = await c.postForm('/suivi', { reference: 'REQ-2026-M3XR', email: 'intrus@exemple.com' });
+  assert.strictEqual(res.status, 404);
+});
+
+test('demande avec collecte à domicile pour un proche et vues back-office (kanban, agent, utilisateurs)', async () => {
+  const c = client();
+  const page = await c.req('/demande');
+  // Date future qui ne soit pas un dimanche
+  const d = new Date(Date.now() + 3 * 86400_000);
+  if (d.getUTCDay() === 0) d.setUTCDate(d.getUTCDate() + 1);
+  const dateStr = d.toISOString().slice(0, 10);
+
+  const fd = new FormData();
+  const fields = {
+    _csrf: c.csrfOf(page.text_), beneficiary_type: 'PROCHE', beneficiary_name: 'Ousmane Diop',
+    beneficiary_relation: 'Père', needs_home_collection: 'on', prefers_phone_call: 'on',
+    service_id: '3', target_administration: 'Tribunal d\u2019instance', urgency: 'STANDARD',
+    description: 'Certificat de nationalité avec collecte à domicile.',
+    delivery_mode: 'COLLECTE', collection_address: 'Point E, rue 12, Dakar',
+    collection_date: dateStr, collection_slot: 'MATIN',
+    contact_name: 'Fatou Diop', contact_phone: '+221 77 555 44 33', contact_email: 'fatou.diop@exemple.com',
+    consent: 'on',
+  };
+  for (const [k, v] of Object.entries(fields)) fd.set(k, v);
+  const res = await c.req('/demande', { method: 'POST', body: fd });
+  assert.strictEqual(res.status, 303);
+
+  const admin = client();
+  await admin.login('admin@mandato.demo');
+  const kanban = await admin.req('/admin?vue=kanban');
+  assert.strictEqual(kanban.status, 200);
+  assert.match(kanban.text_, /Tableau Kanban/);
+  const usersPage = await admin.req('/admin/utilisateurs');
+  assert.strictEqual(usersPage.status, 200);
+  assert.match(usersPage.text_, /Koffi Mensah/);
+
+  const agent = client();
+  await agent.login('agent@mandato.demo');
+  assert.strictEqual((await agent.req('/admin')).status, 200);
+  const agentMission = await agent.req('/agent');
+  assert.strictEqual(agentMission.status, 200);
+  assert.match(agentMission.text_, /Mode Agent Terrain/);
+  assert.match(agentMission.text_, /Itinéraire/);
+  assert.strictEqual((await agent.req('/admin/utilisateurs')).status, 403);
+});
+
+test('mobile : /dossiers filtrés, /profil préférences et devis avec frais de déplacement + ANNULEE', async () => {
+  const c = client();
+  await c.login('awa.diallo@exemple.com');
+  const dCours = await c.req('/dossiers?statut=EN_COURS');
+  assert.strictEqual(dCours.status, 200);
+  assert.match(dCours.text_, /REQ-2026-K7P4/);
+  const dTerm = await c.req('/dossiers?statut=TERMINES');
+  assert.strictEqual(dTerm.status, 200);
+  assert.match(dTerm.text_, /Aucun dossier dans cette catégorie/);
+
+  await c.postForm('/profil/preferences', {
+    phone: '+221 77 412 33 21', notif_email: 'on', notif_whatsapp: 'on', notif_call: 'on',
+    default_reduced_mobility: 'on', default_accessibility_notes: 'Sonner 2 fois',
+  }, '/profil');
+  const profil = await c.req('/profil');
+  assert.match(profil.text_, /Sonner 2 fois/);
+
+  // Frais de déplacement + transition vers ANNULEE côté admin
+  const admin = client();
+  await admin.login('admin@mandato.demo');
+  const page = await admin.req('/agent/dossiers/REQ-2026-K7P4');
+  assert.strictEqual(page.status, 200);
+  const body = new URLSearchParams({ _csrf: admin.csrfOf(page.text_), fee_amount: '5000', express_fee_amount: '0', travel_fee_amount: '1500', status: 'ENVOYE', notes: '' });
+  await admin.req('/admin/dossiers/REQ-2026-K7P4/devis', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
+  const updated = await admin.req('/agent/dossiers/REQ-2026-K7P4');
+  assert.match(updated.text_, /6\u00a0500\u00a0FCFA/);
+
+  await admin.postForm('/admin/dossiers/REQ-2026-K7P4/statut', { to_status: 'ANNULEE', public_comment: 'Annulée à la demande du client.' }, '/admin/dossiers/REQ-2026-K7P4');
+  const dTermAfter = await c.req('/dossiers?statut=TERMINES');
+  assert.match(dTermAfter.text_, /Annulée/);
+});

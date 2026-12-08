@@ -1,0 +1,382 @@
+/**
+ * Vues du back-office (agents et administrateurs).
+ */
+'use strict';
+
+const { html, raw } = require('../html');
+const c = require('../components');
+const domain = require('../../lib/domain');
+const format = require('../../lib/format');
+const espace = require('./espace');
+
+function accessIcons(r) {
+  const items = [];
+  if (r.needs_reduced_mobility) items.push(html`<span class="a11y-flag" title="Mobilité réduite / handicap">${c.icon('access', { size: 18 })}<span class="sr-only">Mobilité réduite</span></span>`);
+  if (r.needs_home_collection || r.delivery_mode === 'COLLECTE') items.push(html`<span class="a11y-flag" title="Collecte physique">${c.icon('home', { size: 18 })}<span class="sr-only">Collecte physique</span></span>`);
+  if (r.prefers_phone_call) items.push(html`<span class="a11y-flag" title="Préfère être appelé">${c.icon('phone', { size: 18 })}<span class="sr-only">Préfère être appelé</span></span>`);
+  return items.length ? html`<span class="a11y-flags">${items}</span>` : '';
+}
+
+function adminNav(user, current) {
+  return html`<nav class="admin-nav" aria-label="Back-office">
+    <ul class="list-plain">
+      <li><a href="/agent"${current === 'agent' ? raw(' aria-current="page"') : ''}>Missions terrain</a></li>
+      <li><a href="/admin"${current === 'dossiers' ? raw(' aria-current="page"') : ''}>Tous les dossiers</a></li>
+      ${user.role === 'admin' ? html`<li><a href="/admin/utilisateurs"${current === 'users' ? raw(' aria-current="page"') : ''}>Utilisateurs & rôles</a></li>` : ''}
+    </ul>
+    <p class="small muted">Connecté en tant que <strong>${user.full_name}</strong> (${domain.ROLES[user.role]})</p>
+  </nav>`;
+}
+
+function mapUrlFor(r) {
+  const dest = r.collection_address || r.target_administration;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(dest)}`;
+}
+
+/* ================================================================== */
+/* Mode Agent Terrain Mobile (/agent)                                  */
+/* ================================================================== */
+function agentDashboard({ user, items, filter = '' }) {
+  const filters = [
+    { key: '', label: 'Actives' },
+    { key: 'collecte', label: 'Collectes / terrain' },
+    { key: 'terminees', label: 'Terminées' },
+  ];
+  return html`
+  <div class="page-header page-header--compact"><div class="container container--wide">
+    <h1>Mode Agent Terrain</h1>
+    ${adminNav(user, 'agent')}
+  </div></div>
+  <div class="container container--wide section">
+    <nav class="filters" aria-label="Filtrer les missions">
+      <ul class="filters__list">
+        ${filters.map((f) => html`<li><a class="chip" href="/agent${f.key ? `?filtre=${f.key}` : ''}"${filter === f.key ? raw(' aria-current="true"') : ''}>${f.label}</a></li>`)}
+      </ul>
+    </nav>
+    <p class="small muted" role="status">${items.length} mission(s)</p>
+
+    ${items.length ? html`<ul class="dossier-list list-plain">
+      ${items.map((r) => {
+        const address = r.collection_address || r.target_administration;
+        return html`<li class="dossier-card ${r.urgency === 'EXPRESS' ? 'dossier-card--action' : ''}">
+          <article aria-labelledby="mission-${r.id}">
+            <div class="dossier-card__head">
+              <div>
+                <p class="dossier-card__ref">${r.reference} ${r.urgency === 'EXPRESS' ? html`<span class="badge badge--danger badge--sm">Express</span>` : ''} ${accessIcons(r)}</p>
+                <h2 id="mission-${r.id}" class="dossier-card__title">${r.service_name}</h2>
+                <p class="small"><strong>${r.beneficiary_name}</strong>${r.beneficiary_type === 'PROCHE' ? ` (aidant : ${r.contact_name})` : ''}</p>
+              </div>
+              ${c.statusBadge(r.status)}
+            </div>
+            <p class="mission-address">${c.icon('mapPin', { size: 18 })} <span>${address}${r.collection_date ? ` · ${format.date(r.collection_date)} (${domain.COLLECTION_SLOTS[r.collection_slot] || ''})` : ''}</span></p>
+            ${r.accessibility_notes ? html`<p class="small callout callout--sage">${r.accessibility_notes}</p>` : ''}
+            <div class="mission-actions">
+              <a class="btn btn--secondary btn--sm" href="tel:${r.contact_phone.replace(/\s/g, '')}" aria-label="Appeler ${r.contact_name} au ${r.contact_phone}">${c.icon('phone', { size: 18 })} Appeler</a>
+              <a class="btn btn--secondary btn--sm" href="${mapUrlFor(r)}" target="_blank" rel="noopener noreferrer" aria-label="Itinéraire vers ${address}">${c.icon('mapPin', { size: 18 })} Itinéraire</a>
+              <a class="btn btn--primary btn--sm" href="/agent/dossiers/${r.reference}">Traiter le dossier</a>
+            </div>
+          </article>
+        </li>`;
+      })}
+    </ul>` : c.emptyState('Aucune mission dans cette catégorie.')}
+  </div>`;
+}
+
+/* ================================================================== */
+/* Liste / Kanban                                                      */
+/* ================================================================== */
+function dashboard({ user, items, filters, counts, agents, view }) {
+  const qs = (extra) => {
+    const p = new URLSearchParams({ ...filters, ...extra });
+    for (const [k, v] of [...p.entries()]) if (!v) p.delete(k);
+    const s = p.toString();
+    return s ? `?${s}` : '';
+  };
+  return html`
+  <div class="page-header page-header--compact"><div class="container container--wide">
+    <h1>Back-office — Dossiers</h1>
+    ${adminNav(user, 'dossiers')}
+  </div></div>
+  <div class="container container--wide section">
+    <ul class="stat-grid list-plain" aria-label="Répartition des dossiers par statut">
+      ${domain.STATUS_KEYS.map((k) => html`<li><a class="stat ${filters.status === k ? 'stat--active' : ''} stat--${domain.STATUSES[k].tone}" href="/admin${qs({ status: filters.status === k ? '' : k })}"${filters.status === k ? raw(' aria-current="true"') : ''}>
+        <span class="stat__value">${counts[k] || 0}</span><span class="stat__label">${domain.STATUSES[k].label}</span></a></li>`)}
+    </ul>
+
+    <form method="get" action="/admin" class="filter-bar" role="search" aria-label="Filtrer les dossiers">
+      <input type="hidden" name="vue" value="${view}">
+      ${c.input({ name: 'q', label: 'Recherche', value: filters.q, hint: 'Référence, nom ou e-mail', extra: { type: 'search' } })}
+      ${c.select({ name: 'status', label: 'Statut', value: filters.status, placeholder: 'Tous', options: domain.STATUS_KEYS.map((k) => ({ value: k, label: domain.STATUSES[k].label })) })}
+      ${c.select({ name: 'category', label: 'Catégorie', value: filters.category, placeholder: 'Toutes', options: Object.entries(domain.CATEGORIES).map(([value, cat]) => ({ value, label: cat.label })) })}
+      ${c.select({ name: 'urgency', label: 'Urgence', value: filters.urgency, placeholder: 'Toutes', options: [{ value: 'EXPRESS', label: 'Express' }, { value: 'STANDARD', label: 'Standard' }] })}
+      ${user.role === 'admin' ? c.select({ name: 'agent', label: 'Agent', value: filters.agent, placeholder: 'Tous', options: [{ value: 'none', label: 'Non affecté' }, ...agents.map((a) => ({ value: a.id, label: a.full_name }))] }) : ''}
+      ${c.select({ name: 'accessibility', label: 'Accessibilité', value: filters.accessibility, placeholder: 'Tous les dossiers', options: [{ value: '1', label: 'Avec besoins spécifiques' }] })}
+      <div class="filter-bar__actions">
+        <button type="submit" class="btn btn--primary">${c.icon('search', { size: 20 })} Filtrer</button>
+        <a class="btn btn--link" href="/admin?vue=${view}">Réinitialiser</a>
+      </div>
+    </form>
+
+    <div class="toolbar">
+      <p role="status" class="toolbar__title">${items.length} dossier(s)</p>
+      <div class="segmented" role="group" aria-label="Mode d\u2019affichage">
+        <a class="segmented__btn" href="/admin${qs({ vue: 'liste' })}"${view === 'liste' ? raw(' aria-current="true"') : ''}>Liste</a>
+        <a class="segmented__btn" href="/admin${qs({ vue: 'kanban' })}"${view === 'kanban' ? raw(' aria-current="true"') : ''}>Kanban</a>
+      </div>
+    </div>
+
+    ${view === 'kanban' ? kanban(items) : listTable(items)}
+  </div>`;
+}
+
+function listTable(items) {
+  if (!items.length) return c.emptyState('Aucun dossier ne correspond à ces filtres.');
+  return html`<div class="table-wrap" role="region" aria-labelledby="table-caption" tabindex="0">
+    <table class="table">
+      <caption id="table-caption" class="sr-only">Liste des dossiers</caption>
+      <thead><tr>
+        <th scope="col">Référence</th><th scope="col">Bénéficiaire</th><th scope="col">Service</th>
+        <th scope="col">Statut</th><th scope="col">Urgence</th><th scope="col">Agent</th><th scope="col">Besoins</th><th scope="col">Mis à jour</th>
+      </tr></thead>
+      <tbody>
+        ${items.map((r) => html`<tr>
+          <th scope="row"><a href="/admin/dossiers/${r.reference}">${r.reference}</a></th>
+          <td>${r.beneficiary_name}${r.beneficiary_type === 'PROCHE' ? html`<br><span class="small muted">via ${r.contact_name} (aidant)</span>` : ''}</td>
+          <td>${r.service_name}</td>
+          <td>${c.statusBadge(r.status)}</td>
+          <td>${r.urgency === 'EXPRESS' ? html`<span class="badge badge--danger">Express</span>` : 'Standard'}</td>
+          <td>${r.agent_name || html`<span class="muted">Non affecté</span>`}</td>
+          <td>${accessIcons(r)}</td>
+          <td><time datetime="${r.updated_at}">${format.date(r.updated_at)}</time></td>
+        </tr>`)}
+      </tbody>
+    </table>
+  </div>`;
+}
+
+/** Kanban accessible : colonnes = listes titrées ; le changement de statut se fait dans la fiche (pas de glisser-déposer). */
+function kanban(items) {
+  return html`<div class="kanban" role="region" aria-label="Tableau Kanban des dossiers, défilement horizontal" tabindex="0">
+    ${domain.STATUS_KEYS.map((k) => {
+      const col = items.filter((r) => r.status === k);
+      return html`<section class="kanban__col kanban__col--${domain.STATUSES[k].tone}" aria-labelledby="col-${k}">
+        <h2 id="col-${k}" class="kanban__title">${domain.STATUSES[k].label} <span class="count">${col.length}</span></h2>
+        ${col.length ? html`<ul class="list-plain kanban__list">
+          ${col.map((r) => html`<li class="kanban__card">
+            <a href="/admin/dossiers/${r.reference}" class="kanban__link"><strong>${r.reference}</strong><span class="sr-only"> — </span></a>
+            <p>${r.beneficiary_name}</p>
+            <p class="small muted">${r.service_name}</p>
+            <p class="kanban__meta">${r.urgency === 'EXPRESS' ? html`<span class="badge badge--danger badge--sm">Express</span>` : ''} ${accessIcons(r)}</p>
+            <p class="small">${r.agent_name ? `Agent : ${r.agent_name}` : 'Non affecté'}</p>
+          </li>`)}
+        </ul>` : html`<p class="small muted kanban__empty">Aucun dossier</p>`}
+      </section>`;
+    })}
+  </div>`;
+}
+
+/* ================================================================== */
+/* Fiche dossier                                                       */
+/* ================================================================== */
+function disbursementRows(lines) {
+  const rows = [...lines];
+  while (rows.length < 4) rows.push({ label: '', amount: '' });
+  return rows.map((l, i) => html`<div class="disb-row">
+    <div class="field"><label class="label" for="f-disb-label-${i}">Libellé du débours ${i + 1}</label>
+      <input class="input" id="f-disb-label-${i}" name="disb_label" value="${l.label}" maxlength="120"></div>
+    <div class="field"><label class="label" for="f-disb-amount-${i}">Montant (FCFA)</label>
+      <input class="input" id="f-disb-amount-${i}" name="disb_amount" value="${l.amount}" inputmode="numeric" pattern="[0-9 ]*"></div>
+  </div>`);
+}
+
+function dossier({ user, request: r, mandate, documents, invoice, timeline, agents, csrfToken }) {
+  const isAdmin = user.role === 'admin';
+  const transitions = domain.TRANSITIONS[r.status];
+  const mandateValid = mandate && mandate.status === 'VALIDE';
+  const signedDoc = mandate && mandate.signed_document_id ? documents.find((d) => d.id === mandate.signed_document_id) : null;
+  const identityDocs = documents.filter((d) => d.category === 'PIECE_IDENTITE' && !d.purged_at);
+  const canPurge = r.status === 'CLOTUREE' || r.status === 'ANNULEE';
+
+  return html`
+  <div class="page-header page-header--compact"><div class="container container--wide">
+    <nav aria-label="Fil d\u2019Ariane" class="breadcrumb"><ol><li><a href="/agent">Missions</a></li><li><a href="/admin">Back-office</a></li><li aria-current="page">${r.reference}</li></ol></nav>
+    <div class="toolbar">
+      <div>
+        <h1>${r.reference} ${r.urgency === 'EXPRESS' ? html`<span class="badge badge--danger">Express</span>` : ''}</h1>
+        <p class="lead">${r.service_name} — ${r.beneficiary_name} ${accessIcons(r)}</p>
+      </div>
+      ${c.statusBadge(r.status)}
+    </div>
+    <div class="mission-actions">
+      <a class="btn btn--secondary btn--sm" href="tel:${r.contact_phone.replace(/\s/g, '')}">${c.icon('phone', { size: 18 })} Appeler ${r.contact_name}</a>
+      <a class="btn btn--secondary btn--sm" href="${mapUrlFor(r)}" target="_blank" rel="noopener noreferrer">${c.icon('mapPin', { size: 18 })} Itinéraire</a>
+    </div>
+  </div></div>
+
+  <div class="container container--wide section">
+    ${c.progress(r.status, { detailed: true })}
+    ${(r.needs_reduced_mobility || r.prefers_phone_call || r.accessibility_notes) ? html`<div class="callout callout--sage" role="note">
+      <p><strong>${c.icon('access')} Besoins d\u2019accessibilité :</strong>
+      ${[r.needs_reduced_mobility && 'mobilité réduite / handicap', r.needs_home_collection && 'collecte à domicile', r.prefers_phone_call && 'préfère être appelé par téléphone'].filter(Boolean).join(', ')}.
+      ${r.accessibility_notes || ''}</p></div>` : ''}
+
+    <div class="grid grid--2-1">
+      <div>
+        <!-- Changement de statut -->
+        <section class="card" aria-labelledby="status-title">
+          <h2 id="status-title" class="h3">Mettre à jour le dossier</h2>
+          ${!mandateValid && transitions.some((t) => domain.REQUIRES_VALID_MANDATE.includes(t)) ? html`<p class="callout callout--warning small">${c.icon('alert', { size: 18 })} Le mandat doit être validé avant de passer « Prêt pour exécution ».</p>` : ''}
+          <form method="post" action="/admin/dossiers/${r.reference}/statut" class="form" novalidate>
+            ${c.csrfField(csrfToken)}
+            ${c.select({ name: 'to_status', label: 'Nouveau statut', placeholder: null, value: r.status, hint: 'Seules les transitions autorisées sont proposées.',
+              options: [{ value: r.status, label: `${domain.statusLabel(r.status)} (inchangé — ajouter un commentaire)` },
+                ...transitions.map((t) => ({ value: t, label: `${domain.statusLabel(t)}${!mandateValid && domain.REQUIRES_VALID_MANDATE.includes(t) ? ' — mandat requis' : ''}` }))] })}
+            ${c.textarea({ name: 'public_comment', label: 'Commentaire public (notifié au client)', rows: 3, hint: `Envoyé par e-mail${r.contact_whatsapp ? ', WhatsApp' : ''}${r.prefers_phone_call ? ' + tâche d\u2019appel (le client préfère l\u2019oral)' : ''}. Obligatoire pour « Pièces manquantes ».`, extra: { maxlength: 1000 } })}
+            ${c.textarea({ name: 'internal_note', label: 'Note interne (équipe uniquement)', rows: 2, extra: { maxlength: 1000 } })}
+            <button type="submit" class="btn btn--primary">Enregistrer la mise à jour</button>
+          </form>
+        </section>
+
+        <!-- Mandat -->
+        <section class="card" aria-labelledby="mandate-title">
+          <div class="card__head"><h2 id="mandate-title" class="h3">${c.icon('pen')} Mandat de représentation</h2>${mandate ? c.toneBadge(domain.MANDATE_STATUSES, mandate.status) : ''}</div>
+          <p>Mandant : <strong>${mandate ? mandate.mandator_name : '—'}</strong></p>
+          ${signedDoc ? html`<p><a class="btn btn--secondary btn--sm" href="/documents/${signedDoc.id}/telecharger">${c.icon('download', { size: 20 })} Consulter le mandat signé</a></p>` : html`<p class="muted">Aucun mandat signé déposé pour l\u2019instant.</p>`}
+          ${mandate && mandate.status === 'REFUSE' ? html`<p class="small">Motif du dernier refus : ${mandate.rejection_reason}</p>` : ''}
+          ${signedDoc && mandate.status === 'DEPOSE' ? html`<form method="post" action="/admin/dossiers/${r.reference}/mandat" class="form" novalidate>
+            ${c.csrfField(csrfToken)}
+            ${c.textarea({ name: 'reason', label: 'Motif en cas de refus (visible du client)', rows: 2, extra: { maxlength: 500 } })}
+            <div class="btn-row">
+              <button type="submit" name="decision" value="VALIDE" class="btn btn--success">${c.icon('check', { size: 20 })} Valider le mandat</button>
+              <button type="submit" name="decision" value="REFUSE" class="btn btn--danger-outline">Refuser</button>
+            </div>
+          </form>` : ''}
+        </section>
+
+        <!-- Documents -->
+        <section class="card" aria-labelledby="docs-title">
+          <h2 id="docs-title" class="h3">${c.icon('lock')} Documents du dossier (${documents.length})</h2>
+          ${espace.documentRows(documents, 'Aucun document.')}
+          ${html`<form method="post" action="/admin/dossiers/${r.reference}/documents" enctype="multipart/form-data" class="form upload-zone" novalidate>
+            ${c.csrfField(csrfToken)}
+            <h3 class="h4">Ajouter un document</h3>
+            ${c.select({ name: 'category', label: 'Type', required: true, value: 'RECEPISSE', options: [
+              { value: 'RECEPISSE', label: 'Récépissé (visible du client)' },
+              { value: 'DOCUMENT_FINAL', label: 'Document final (visible du client)' },
+              { value: 'PIECE_IDENTITE', label: 'Pièce d\u2019identité collectée (scan)' },
+              { value: 'JUSTIFICATIF', label: 'Justificatif collecté (scan)' },
+              { value: 'MANDAT_SIGNE', label: 'Mandat signé collecté' },
+              { value: 'AUTRE', label: 'Autre' },
+            ] })}
+            <div class="field">
+              <label class="label" for="f-team-files">Fichiers</label>
+              <input class="input input--file" id="f-team-files" name="fichiers" type="file" multiple accept="${espace.FILE_ACCEPT}" required data-file-input data-max-files="8">
+              <ul class="file-list" data-file-list aria-live="polite"></ul>
+            </div>
+            <button type="submit" class="btn btn--secondary">${c.icon('upload', { size: 20 })} Téléverser (chiffré)</button>
+          </form>`}
+        </section>
+
+        <section class="card" aria-labelledby="timeline-title">
+          <h2 id="timeline-title" class="h3">${c.icon('clock')} Historique complet</h2>
+          ${espace.timelineList(timeline, { staff: true })}
+        </section>
+      </div>
+
+      <div>
+        <!-- Affectation -->
+        <section class="card" aria-labelledby="assign-title">
+          <h2 id="assign-title" class="h3">${c.icon('user')} Agent de terrain</h2>
+          <p>${r.agent_name ? html`Affecté à <strong>${r.agent_name}</strong>${r.agent_phone ? ` (${r.agent_phone})` : ''}` : html`<span class="muted">Non affecté</span>`}</p>
+          ${isAdmin ? html`<form method="post" action="/admin/dossiers/${r.reference}/affectation" class="form" novalidate>
+            ${c.csrfField(csrfToken)}
+            ${c.select({ name: 'agent_id', label: 'Affecter à', value: r.assigned_agent_id || '', placeholder: '— Aucun agent —', options: agents.map((a) => ({ value: a.id, label: `${a.full_name} (${domain.ROLES[a.role]})` })) })}
+            <button type="submit" class="btn btn--secondary">Enregistrer l\u2019affectation</button>
+          </form>` : ''}
+        </section>
+
+        <!-- Devis -->
+        <section class="card" aria-labelledby="invoice-title">
+          <div class="card__head"><h2 id="invoice-title" class="h3">Devis</h2>${invoice ? c.toneBadge(domain.INVOICE_STATUSES, invoice.status) : ''}</div>
+          ${invoice ? html`<p class="small muted">N° ${invoice.number}</p>${c.invoiceTable(invoice)}` : html`<p class="muted">Aucun devis.</p>`}
+          ${isAdmin ? html`<details class="disclosure"${invoice && invoice.status === 'BROUILLON' ? raw(' open') : ''}>
+            <summary>Modifier le devis</summary>
+            <form method="post" action="/admin/dossiers/${r.reference}/devis" class="form" novalidate>
+              ${c.csrfField(csrfToken)}
+              <fieldset class="fieldset"><legend class="label">Honoraires & déplacements</legend>
+                <div class="grid grid--2">
+                  ${c.input({ name: 'fee_amount', label: 'Prestation (FCFA)', value: invoice ? invoice.fee_amount : '', required: true, extra: { inputmode: 'numeric', pattern: '[0-9 ]*' } })}
+                  ${c.input({ name: 'express_fee_amount', label: 'Supplément Express (FCFA)', value: invoice ? invoice.express_fee_amount : 0, required: true, extra: { inputmode: 'numeric', pattern: '[0-9 ]*' } })}
+                </div>
+                ${c.input({ name: 'travel_fee_amount', label: 'Frais de déplacement / collecte (FCFA)', value: invoice ? invoice.travel_fee_amount : 0, required: true, extra: { inputmode: 'numeric', pattern: '[0-9 ]*' } })}
+              </fieldset>
+              <fieldset class="fieldset"><legend class="label">Débours officiels (timbres, droits)</legend>
+                <p class="hint">Refacturés à l\u2019identique, sur justificatif. Laissez vides les lignes inutiles.</p>
+                ${disbursementRows(invoice ? invoice.disbursementLines : [])}
+              </fieldset>
+              ${c.select({ name: 'status', label: 'Statut du devis', value: invoice ? invoice.status : 'BROUILLON', placeholder: null, options: Object.entries(domain.INVOICE_STATUSES).map(([value, s]) => ({ value, label: s.label })) })}
+              ${c.textarea({ name: 'notes', label: 'Note visible sur le devis', value: invoice ? invoice.notes : '', rows: 2, extra: { maxlength: 500 } })}
+              <button type="submit" class="btn btn--primary">Enregistrer le devis</button>
+            </form>
+          </details>` : ''}
+        </section>
+
+        <section class="card" aria-labelledby="req-title">
+          <h2 id="req-title" class="h3">Informations de la demande</h2>
+          ${espace.requestDetails(r)}
+        </section>
+
+        <!-- Purge sécurisée -->
+        ${isAdmin ? html`<section class="card card--danger" aria-labelledby="purge-title">
+          <h2 id="purge-title" class="h3">${c.icon('trash')} Purge sécurisée des pièces d\u2019identité</h2>
+          ${r.identity_purged_at ? html`<p>${c.icon('check')} Purge effectuée le ${format.dateTime(r.identity_purged_at)}.</p>`
+            : !canPurge ? html`<p class="muted">Disponible uniquement une fois le dossier clôturé ou annulé.</p>`
+            : html`<p>${identityDocs.length} fichier(s) seront <strong>écrasés puis supprimés définitivement</strong>.${r.purge_scheduled_at ? ` (Purge programmée au plus tard le ${format.date(r.purge_scheduled_at)}.)` : ''} Cette action est irréversible.</p>
+              <form method="post" action="/admin/dossiers/${r.reference}/purge" class="form" novalidate data-confirm="Confirmer la destruction définitive des pièces d\u2019identité ?">
+                ${c.csrfField(csrfToken)}
+                ${c.input({ name: 'confirm_reference', label: `Pour confirmer, saisissez la référence ${r.reference}`, required: true, extra: { autocomplete: 'off', spellcheck: 'false' } })}
+                <button type="submit" class="btn btn--danger">${c.icon('trash', { size: 20 })} Purger les pièces d\u2019identité</button>
+              </form>`}
+        </section>` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ================================================================== */
+/* Utilisateurs                                                        */
+/* ================================================================== */
+function users({ user, list, csrfToken }) {
+  return html`
+  <div class="page-header page-header--compact"><div class="container container--wide">
+    <h1>Utilisateurs & rôles</h1>
+    ${adminNav(user, 'users')}
+  </div></div>
+  <div class="container container--wide section">
+    <div class="table-wrap" role="region" aria-labelledby="users-caption" tabindex="0">
+      <table class="table">
+        <caption id="users-caption" class="sr-only">Utilisateurs de la plateforme</caption>
+        <thead><tr><th scope="col">Nom</th><th scope="col">E-mail</th><th scope="col">Dossiers</th><th scope="col">Dernière connexion</th><th scope="col">Rôle et statut</th></tr></thead>
+        <tbody>
+          ${list.map((u) => html`<tr>
+            <th scope="row">${u.full_name}${u.is_active ? '' : html` <span class="badge badge--neutral badge--sm">Désactivé</span>`}</th>
+            <td>${u.email}</td>
+            <td>${u.request_count}</td>
+            <td>${u.last_login_at ? format.dateTime(u.last_login_at) : '—'}</td>
+            <td>${u.id === user.id ? html`<span>${domain.ROLES[u.role]} (vous)</span>` : html`<form method="post" action="/admin/utilisateurs/${u.id}" class="inline-form inline-form--row">
+              ${c.csrfField(csrfToken)}
+              <label class="sr-only" for="role-${u.id}">Rôle de ${u.full_name}</label>
+              <select class="input input--sm" id="role-${u.id}" name="role">
+                ${Object.entries(domain.ROLES).map(([value, label]) => html`<option value="${value}"${u.role === value ? raw(' selected') : ''}>${label}</option>`)}
+              </select>
+              <label class="checkbox checkbox--inline"><input type="checkbox" name="is_active" value="on"${u.is_active ? raw(' checked') : ''}> Actif</label>
+              <button type="submit" class="btn btn--secondary btn--sm">Enregistrer<span class="sr-only"> pour ${u.full_name}</span></button>
+            </form>`}</td>
+          </tr>`)}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+module.exports = { dashboard, agentDashboard, dossier, users };

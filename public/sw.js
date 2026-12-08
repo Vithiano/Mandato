@@ -1,0 +1,72 @@
+/**
+ * Service Worker Mandato (PWA légère et sécurisée).
+ * - Met en cache uniquement les ressources statiques publiques et le catalogue
+ *   public des services, jamais les dossiers, documents ou données personnelles.
+ * - Affiche /hors-ligne si la connexion est coupée sur une page non mise en cache.
+ */
+'use strict';
+
+const CACHE_NAME = 'mandato-static-v1';
+const STATIC_ASSETS = [
+  '/css/app.css',
+  '/js/prefs.js',
+  '/js/app.js',
+  '/favicon.svg',
+  '/manifest.webmanifest',
+  '/hors-ligne',
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const { request } = event;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Ressources statiques : réseau en priorité puis cache (pour refléter les mises à jour immédiatement)
+  if (STATIC_ASSETS.includes(url.pathname)) {
+    event.respondWith(
+      fetch(request).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(request, copy));
+        }
+        return res;
+      }).catch(() => caches.match(request)),
+    );
+    return;
+  }
+
+  // Pages publiques non sensibles : réseau en priorité, sinon repli sur /hors-ligne
+  if (request.mode === 'navigate') {
+    const publicSafe = ['/', '/home', '/services', '/fonctionnement-securite', '/accessibilite', '/confidentialite'];
+    event.respondWith(
+      fetch(request).then((res) => {
+        if (res.ok && publicSafe.includes(url.pathname)) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(request, copy));
+        }
+        return res;
+      }).catch(async () => {
+        if (publicSafe.includes(url.pathname)) {
+          const cached = await caches.match(request);
+          if (cached) return cached;
+        }
+        return caches.match('/hors-ligne');
+      }),
+    );
+  }
+});
